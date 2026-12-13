@@ -71,6 +71,7 @@ vi.mock('../api/modules/examples', () => ({
 
 vi.mock('../api/modules/scan', () => ({
   detectText: vi.fn(),
+  fetchParagraphEvidence: vi.fn(),
   preflightText: vi.fn(),
 }));
 
@@ -122,6 +123,43 @@ const createDeferred = <T>() => {
     reject = fail;
   });
   return { promise, resolve, reject };
+};
+
+const evidenceParagraph = '😀Ａlpha beta gamma. Alpha beta gamma.';
+const evidenceParagraphSeparator = '\r\n \t\r';
+const evidenceText = evidenceParagraph + evidenceParagraphSeparator + evidenceParagraph;
+const paragraphFeatures = '[data-testid="paragraph-features"]';
+const paragraphMark = '[data-testid="paragraph-evidence-mark"]';
+
+const installParagraphResult = (store: ReturnType<typeof useScanStore>, id: number) => {
+  expect(store.loadHistoryRecord({
+    id, inputText: evidenceText,
+    analysis: {
+      summary: { ai: 77, human: 23 },
+      sentences: [0, 1].map((index) => ({
+        id: `para-${index}`, raw: evidenceParagraph, text: evidenceParagraph,
+        startParagraph: index + 1, endParagraph: index + 1,
+        type: index ? 'human' : 'ai', probability: index ? 0.23 : 0.77,
+      })),
+    },
+  })).toBe(true);
+};
+
+const paragraphReply = (id: number, index: number): scanApi.ParagraphEvidenceResult => {
+  const start = index ? Array.from(evidenceParagraph + evidenceParagraphSeparator).length : 0;
+  return {
+    detectionId: id, paragraphId: `para-${index}`,
+    sourceRange: { start, end: start + Array.from(evidenceParagraph).length },
+    status: 'complete', route: { language: 'en', domain: 'news', source: 'document' },
+    featureSchemaVersion: 1, comparisonRuleVersion: null, reasons: ['no_applicable_reference'],
+    observations: [
+      { dimension: 'rhythm', metric: 'sentence_length_median', value: 3, unit: 'words',
+        basis: { scope: 'paragraph', sentenceCount: 2 }, reference: null, direction: null, mainResultRelation: null, reasons: [] },
+      { dimension: 'phrase_template', metric: 'repeated_phrase', value: 2, unit: 'occurrences',
+        basis: { scope: 'spans', offsets: [{ start: 1, end: 17 }, { start: 19, end: 35 }] },
+        reference: null, direction: null, mainResultRelation: null, reasons: [] },
+    ],
+  };
 };
 
 const makeHistoryResponse = (records = []) => ({
@@ -202,6 +240,7 @@ describe('ScanPage panel switching', () => {
     window.localStorage.setItem('guest_token', 'guest-token');
     vi.mocked(authApi.getStoredGuestToken).mockImplementation(() => window.localStorage.getItem('guest_token') || '');
     vi.mocked(scanApi.detectText).mockReset();
+    vi.mocked(scanApi.fetchParagraphEvidence).mockReset();
     vi.mocked(scanApi.preflightText).mockReset().mockResolvedValue({
       characterCount: 200, tokenCount: 256, minimumTokens: 256, ready: true, estimatedAdditionalCharacters: null,
     });
@@ -673,7 +712,7 @@ describe('ScanPage panel switching', () => {
       await nextTick();
       const exportButtons = wrapper.findAll('[data-testid="result-export"], [data-testid="detail-export"]');
       expect(exportButtons).toHaveLength(1);
-      expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('暂无段落级检测依据');
+      expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('展开右侧各段可查看本段写作特点');
       await exportButtons[0].trigger('click');
       await state.exportReport();
       expect(reportsApi.exportPdfReport).toHaveBeenCalledExactlyOnceWith({
@@ -2406,6 +2445,102 @@ describe('ScanPage panel switching', () => {
     wrapper.unmount();
   });
 
+  it('重复段按原文范围定位，反序响应只更新自己的卡，关闭重开合并在途请求', async () => {
+    route.query = { panel: 'document' };
+    const a = createDeferred<scanApi.ParagraphEvidenceResult>();
+    const b = createDeferred<scanApi.ParagraphEvidenceResult>();
+    const request = vi.mocked(scanApi.fetchParagraphEvidence)
+      .mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
+    const wrapper = mountScanPage();
+    try {
+      await flushPromises();
+      const store = useScanStore();
+      installParagraphResult(store, 101);
+      await nextTick();
+      const [first, second] = wrapper.findAll('.result-paragraph');
+      await first.trigger('mouseenter');
+      expect(request).not.toHaveBeenCalled();
+      await first.get('button').trigger('click');
+      await first.get('button').trigger('click');
+      await first.get('button').trigger('click');
+      await second.get('button').trigger('click');
+      expect(request.mock.calls.map(([id, paragraphId, token]) => [id, paragraphId, token])).toEqual([
+        [101, 'para-0', 'guest-token'], [101, 'para-1', 'guest-token'],
+      ]);
+      store.result = { ...store.result };
+      await nextTick();
+      b.resolve(paragraphReply(101, 1));
+      await flushPromises();
+      expect(first.get(paragraphFeatures).attributes('data-status')).toBe('loading');
+      expect(second.get(paragraphFeatures).attributes('data-status')).toBe('complete');
+      expect(second.findAll(paragraphMark).map((mark) => mark.text())).toEqual(['Ａlpha beta gamma', 'Alpha beta gamma']);
+      expect(second.get('[data-metric="sentence_length_median"]').text()).toContain('3');
+      expect(second.get('[data-testid="paragraph-evidence-route"]').text()).toContain('沿用全文');
+      expect(second.get('[data-testid="paragraph-evidence-status"]').text()).toContain('暂无适用的参考');
+      expect(wrapper.get('.text-6xl').text()).toBe('77%');
+
+      a.resolve({ ...paragraphReply(101, 0), sourceRange: paragraphReply(101, 1).sourceRange });
+      await flushPromises();
+      expect(first.get(paragraphFeatures).attributes('data-status')).toBe('unavailable');
+      expect(first.find(paragraphMark).exists()).toBe(false);
+      expect(second.findAll(paragraphMark)).toHaveLength(2);
+      await second.get('button').trigger('click');
+      const partial = paragraphReply(101, 1);
+      partial.status = 'partial';
+      partial.reasons.push('insufficient_observations');
+      partial.observations[1] = { ...partial.observations[1], value: null, basis: { scope: 'spans', offsets: [] },
+        reasons: ['insufficient_observations'] };
+      request.mockResolvedValueOnce(partial);
+      await second.get('button').trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(second.get(paragraphFeatures).attributes('data-status')).toBe('partial');
+      expect(second.get('[data-metric="repeated_phrase"]').text()).toContain('不足');
+      expect(second.find(paragraphMark).exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('输入改变或切换检测记录会取消在途段落请求，旧响应不可回填', async () => {
+    route.query = { panel: 'document' };
+    const oldText = createDeferred<scanApi.ParagraphEvidenceResult>();
+    const oldRecord = createDeferred<scanApi.ParagraphEvidenceResult>();
+    const request = vi.mocked(scanApi.fetchParagraphEvidence)
+      .mockReturnValueOnce(oldText.promise).mockReturnValueOnce(oldRecord.promise);
+    const wrapper = mountScanPage();
+    try {
+      await flushPromises();
+      const store = useScanStore();
+      installParagraphResult(store, 101);
+      await nextTick();
+      const openFirst = () => wrapper.get('.result-paragraph button').trigger('click');
+      await openFirst();
+      store.setText('Edited after requesting observations.');
+      expect(request.mock.calls[0][3]?.aborted).toBe(true);
+      installParagraphResult(store, 102);
+      await nextTick();
+      await openFirst();
+      oldText.resolve(paragraphReply(101, 0));
+      await flushPromises();
+      expect(wrapper.get(paragraphFeatures).attributes('data-status')).toBe('loading');
+      expect(wrapper.find(paragraphMark).exists()).toBe(false);
+
+      installParagraphResult(store, 103);
+      await nextTick();
+      expect(request.mock.calls[1][3]?.aborted).toBe(true);
+      oldRecord.resolve(paragraphReply(102, 0));
+      request.mockResolvedValueOnce({ ...paragraphReply(103, 0), status: 'failed', observations: [], reasons: ['timeout'] });
+      await openFirst();
+      await flushPromises();
+      expect(wrapper.get(paragraphFeatures).attributes('data-status')).toBe('failed');
+      expect(wrapper.find(paragraphMark).exists()).toBe(false);
+      expect(wrapper.get('.text-6xl').text()).toBe('77%');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('遗留环境开关关闭时仍能定位真实 AI 片段，切换详情、输入或历史会清除标记', async () => {
     vi.stubEnv('VITE_EVIDENCE_ENABLED', 'false');
     route.query = { panel: 'document' };
@@ -2488,14 +2623,16 @@ describe('ScanPage panel switching', () => {
       expect(tabs[0].attributes('aria-selected')).toBe('true');
       expect(wrapper.find('.preview-surface mark').exists()).toBe(false);
       expect(wrapper.findAll('.preview-surface .highlight-chip')).toHaveLength(2);
-      expect(wrapper.find('[data-testid="paragraph-features-placeholder"]').exists()).toBe(false);
+      expect(wrapper.find(paragraphFeatures).exists()).toBe(false);
       await wrapper.get('.result-paragraph button').trigger('click');
       expect(wrapper.get('.result-paragraph button').attributes('aria-expanded')).toBe('true');
-      expect(wrapper.get('[data-testid="paragraph-features-placeholder"]').text()).toContain('暂无段落级检测依据');
+      expect(wrapper.get(paragraphFeatures).text()).toContain('本段写作特点');
+      expect(wrapper.get(paragraphFeatures).attributes('data-status')).toBe('unavailable');
+      expect(scanApi.fetchParagraphEvidence).not.toHaveBeenCalled();
       expect(wrapper.get('.result-paragraph .result-sentence-text').text()).toBe(aiParagraph);
       const detailsButton = wrapper.get('[data-testid="result-evidence"]');
       await detailsButton!.trigger('click');
-      expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('暂无段落级检测依据');
+      expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('展开右侧各段可查看本段写作特点');
       expect(wrapper.findAll('button').filter((button) => button.text().includes(globalT('scan.results.export')))).toHaveLength(1);
       state.closeResultDetail();
       await flushPromises();
@@ -2518,7 +2655,7 @@ describe('ScanPage panel switching', () => {
       expect(wrapper.get('.preview-surface').text()).toContain(oldText);
       expect(scanStore.result?.sentences[0].type).toBe('human');
       expect(wrapper.findAll('[data-testid="evidence-panel"]')).toHaveLength(0);
-      expect(wrapper.find('[data-testid="paragraph-features-placeholder"]').exists()).toBe(false);
+      expect(wrapper.find(paragraphFeatures).exists()).toBe(false);
       await wrapper.get('#result-view-corpus').trigger('click');
       expect(wrapper.find('[data-testid="corpus-preview-expression"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="corpus-preview-empty"]').exists()).toBe(true);
@@ -2675,7 +2812,7 @@ describe('ScanPage panel switching', () => {
     expect(wrapper.get('.text-6xl').element.closest('.shadow-premium')!.outerHTML).toBe(legacySummary);
     state.openResultDetail();
     await flushPromises();
-    expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('暂无段落级检测依据');
+    expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('展开右侧各段可查看本段写作特点');
     expect(wrapper.findComponent(EvidencePanel).exists()).toBe(false);
     state.closeResultDetail();
     await flushPromises();
@@ -2695,7 +2832,7 @@ describe('ScanPage panel switching', () => {
     expect(wrapper.get('.text-6xl').element.closest('.shadow-premium')!.outerHTML).toBe(legacySummary);
     state.openResultDetail();
     await flushPromises();
-    expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('暂无段落级检测依据');
+    expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('展开右侧各段可查看本段写作特点');
     expect(wrapper.findComponent(EvidencePanel).exists()).toBe(false);
     state.closeResultDetail();
     await flushPromises();
@@ -2784,7 +2921,7 @@ describe('ScanPage panel switching', () => {
     if (canShowCorpus) expect(wrapper.get('[data-testid="corpus-preview-expression"]').text()).toBe('用于验证');
     getScanPageSetupState(wrapper).openResultDetail();
     await flushPromises();
-    expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('暂无段落级检测依据');
+    expect(wrapper.get('[data-testid="paragraph-evidence-empty"]').text()).toContain('展开右侧各段可查看本段写作特点');
     expect(wrapper.findComponent(EvidencePanel).exists()).toBe(false);
     expect(wrapper.find('[data-metric]').exists()).toBe(false);
     expect(scanStore.result?.evidence).toEqual(evidence);

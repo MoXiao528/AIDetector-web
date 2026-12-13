@@ -3,7 +3,7 @@ import { computed, onScopeDispose, ref, watch } from 'vue';
 import { globalT } from '../i18n';
 import { fetchScanExamples } from '../api/modules/examples';
 import { extractApiErrorCode } from '../api/client';
-import { detectText } from '../api/modules/scan';
+import { detectText, fetchParagraphEvidence } from '../api/modules/scan';
 import { combineImportedFileContents, readTextFromFile } from '../utils/fileReaders';
 import { clampProbability } from '../utils/detectionStyles';
 import { countCharacters, countVisibleCharacters, formatShortTextMessage, getShortTextEstimate } from '../utils/detectionLength';
@@ -445,6 +445,9 @@ export const useScanStore = defineStore('scan', () => {
     }
     return token;
   };
+
+  const loadParagraphEvidence = async (detectionId, paragraphId, signal) =>
+    fetchParagraphEvidence(detectionId, paragraphId, getHistoryGuestToken(), signal);
 
   const getDetectionIdempotencyKey = (actorGeneration, payloadFingerprint) => {
     if (
@@ -1295,6 +1298,7 @@ export const useScanStore = defineStore('scan', () => {
     analysisError,
     sessionGeneration,
     analyzeText,
+    loadParagraphEvidence,
     historyRecords,
     isHistoryLoading,
     historyLoadFailed,

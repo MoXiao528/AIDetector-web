@@ -179,6 +179,44 @@ export interface DetectionPreflight {
   estimatedAdditionalCharacters: number | null;
 }
 
+export interface ParagraphEvidenceObservation {
+  dimension: 'rhythm' | 'phrase_template';
+  metric: 'sentence_length_median' | 'repeated_phrase';
+  value: number | null;
+  unit: 'effective_han_characters' | 'words' | 'occurrences';
+  basis: {
+    scope: 'paragraph' | 'spans';
+    sentenceCount?: number | null;
+    offsets?: EvidenceOffset[];
+  };
+  reference: null;
+  direction: null;
+  mainResultRelation: null;
+  reasons: string[];
+}
+
+export interface ParagraphEvidenceResult {
+  detectionId: number;
+  paragraphId: string;
+  sourceRange: EvidenceOffset | null;
+  status: 'complete' | 'partial' | 'unavailable' | 'failed';
+  route: { language: string; domain: string; source: 'document' } | null;
+  featureSchemaVersion: 1;
+  comparisonRuleVersion: null;
+  reasons: string[];
+  observations: ParagraphEvidenceObservation[];
+}
+
+export const fetchParagraphEvidence = (detectionId: number, paragraphId: string, guestToken = '', signal?: AbortSignal) =>
+  apiClient.post<ParagraphEvidenceResult>(
+    `/api/v1/detections/${detectionId}/paragraphs/${encodeURIComponent(paragraphId)}/evidence`,
+    undefined,
+    {
+      signal,
+      ...(guestToken ? { auth: false, headers: { Authorization: `Bearer ${guestToken}` } } : {}),
+    },
+  );
+
 export const preflightText = (text: string, guestToken = '', signal?: AbortSignal) =>
   apiClient.post<DetectionPreflight>('/api/v1/detect/preflight', { text }, {
     signal,

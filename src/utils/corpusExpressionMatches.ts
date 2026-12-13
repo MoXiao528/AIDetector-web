@@ -1,5 +1,5 @@
 import type { AnalysisSentence, EvidenceCorpusExpressions, EvidenceOffset } from '../api/modules/scan';
-import { countVisibleCharacters } from './detectionLength';
+import { codePointToUtf16Offsets, paragraphLines } from './sourceText';
 
 export interface CorpusExpressionOccurrence {
   sentenceIndex: number;
@@ -15,13 +15,6 @@ export interface CorpusExpressionMatch {
 }
 
 type SavedSentence = AnalysisSentence & { isFallback?: boolean };
-
-// The backend numbers nonblank lines. Preserve their original UTF-16 positions.
-const paragraphLines = (text: string) => Array.from(text.matchAll(/[^\r\n]+/g), (match) => ({
-  text: match[0],
-  start: match.index!,
-  end: match.index! + match[0].length,
-})).filter((line) => countVisibleCharacters(line.text) !== 0);
 
 export function getCorpusExpressionMatches(
   submittedText: string,
@@ -67,10 +60,7 @@ export function getCorpusExpressionMatches(
   }
   if (nextParagraph !== sourceParagraphs.length + 1) return [];
 
-  const utf16Offsets = [0];
-  for (const character of submittedText) {
-    utf16Offsets.push(utf16Offsets[utf16Offsets.length - 1] + character.length);
-  }
+  const utf16Offsets = codePointToUtf16Offsets(submittedText);
 
   const groups: CorpusExpressionMatch[] = [];
   for (const [index, match] of matches.entries()) {
