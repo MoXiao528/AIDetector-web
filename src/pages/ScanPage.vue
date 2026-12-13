@@ -894,9 +894,27 @@
                           </button>
                           <div v-if="expandedSentenceIds.includes(sentence.id)" :id="`result-paragraph-${index}`" class="px-4 pb-4">
                             <div class="result-sentence-text min-w-0 space-y-3" @mouseover="setActiveSentenceFromResultParagraph($event, sentence)" v-html="formatHighlightedSentence(sentence)" />
-                            <div v-if="sentence.type !== 'metadata'" class="mt-4 border-t border-current/10 pt-3" data-testid="paragraph-features-placeholder">
+                            <div
+                              v-if="sentence.type !== 'metadata'" class="mt-4 border-t border-current/10 pt-3"
+                              data-testid="paragraph-features" :data-status="paragraphEvidence.get(sentence.id)?.status ?? 'unavailable'">
                               <h3 class="font-semibold text-slate-700">{{ t('scan.results.paragraphFeatures') }}</h3>
-                              <p class="mt-1 text-xs leading-5 text-slate-500">{{ t('scan.results.paragraphFeaturesEmpty') }}</p>
+                              <p
+                                v-if="paragraphEvidence.get(sentence.id)?.route" class="mt-1 text-xs leading-5 text-slate-500"
+                                data-testid="paragraph-evidence-route">{{ formatParagraphRoute(paragraphEvidence.get(sentence.id).route) }}</p>
+                              <ul v-if="paragraphEvidence.get(sentence.id)?.observations?.length" class="mt-1 space-y-1 text-xs leading-5 text-slate-600">
+                                <li
+                                  v-for="(observation, observationIndex) in paragraphEvidence.get(sentence.id).observations" :key="observationIndex"
+                                  data-testid="paragraph-evidence-observation" :data-metric="observation.metric">
+                                  <span>{{ formatParagraphObservation(observation) }}</span>
+                                  <span v-if="observation.basis.sentenceCount != null && observation.value !== null" class="ml-1 text-slate-500">{{ t('scan.results.paragraphEvidence.sentenceCount', { count: observation.basis.sentenceCount }) }}</span>
+                                  <span v-for="reason in observation.reasons" :key="reason" class="ml-1 text-slate-500">{{ paragraphEvidenceReason(reason) }}</span>
+                                </li>
+                              </ul>
+                              <div
+                                v-if="paragraphEvidence.get(sentence.id)?.reasons?.length || !paragraphEvidence.has(sentence.id)" role="status"
+                                data-testid="paragraph-evidence-status" class="mt-1 text-xs leading-5 text-slate-500">
+                                <p v-for="reason in paragraphEvidence.get(sentence.id)?.reasons ?? ['source_unavailable']" :key="reason">{{ paragraphEvidenceReason(reason) }}</p>
+                              </div>
                             </div>
                           </div>
                         </article>
@@ -1063,7 +1081,7 @@
 </template>
 
 <script setup>
-import { computed, h, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, h, markRaw, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from 'vue';
 import { Dialog, DialogPanel, DialogTitle, TransitionChild, TransitionRoot } from '@headlessui/vue';
 import { executeTransition, usePreferredReducedMotion } from '@vueuse/core';
 import { useRoute, useRouter } from 'vue-router';
@@ -1117,6 +1135,7 @@ import { useAuthStore } from '../store/auth';
 import { useScanStore } from '../store/scan';
 import { clampProbability, getProbabilityCardClasses, getProbabilityTextClasses } from '../utils/detectionStyles';
 import { getCorpusExpressionMatches } from '../utils/corpusExpressionMatches';
+import { codePointToUtf16Offsets, paragraphLines } from '../utils/sourceText';
 import {
   buildHighlightedPreviewHtml,
   buildCorpusPreviewHtml,
@@ -1181,6 +1200,9 @@ const loginMessage = ref(t('scan.loginPrompt.default'));
 const activeResultTab = ref('scan');
 const resultView = ref('scan');
 const expandedSentenceIds = ref([]);
+const paragraphEvidence = shallowReactive(new Map());
+const sourceParagraphs = computed(() => paragraphLines(scanStore.resultInputText));
+const sourceOffsets = computed(() => codePointToUtf16Offsets(scanStore.resultInputText));
 const resultViewTabs = computed(() => [
   { key: 'scan', label: t('scan.results.detectionTab') },
   { key: 'corpus', label: t('scan.results.corpusTab') },
@@ -1724,15 +1746,104 @@ const focusPreviewCorpusOccurrence = async (expression, index, moveFocus = false
   if (moveFocus) mark?.focus({ preventScroll: true });
   mark?.scrollIntoView?.({ block: 'center', behavior: reducedMotion.value === 'reduce' ? 'auto' : 'smooth' });
 };
+const clearParagraphEvidence = () => {
+  for (const { controller } of paragraphEvidence.values()) controller?.abort();
+  paragraphEvidence.clear();
+  expandedSentenceIds.value = [];
+};
+
+const loadSelectedParagraphEvidence = async (sentence) => {
+  const id = sentence.id;
+  if (sentence.type === 'metadata' || paragraphEvidence.has(id)) return;
+  const detectionId = scanStore.currentResultHistoryId;
+  const snapshot = scanStore.resultInputText;
+  const paragraphIndex = sentence.startParagraph;
+  const source = sourceParagraphs.value[paragraphIndex - 1];
+  const unavailable = { status: 'unavailable', reasons: ['source_unavailable'] };
+  if (!Number.isSafeInteger(detectionId) || detectionId <= 0 || snapshot !== scanStore.inputText ||
+      sentence.isFallback || !Number.isInteger(paragraphIndex) || sentence.endParagraph !== paragraphIndex ||
+      id !== `para-${paragraphIndex - 1}` || !source || source.text !== sentence.text || source.text !== sentence.raw) {
+    paragraphEvidence.set(id, unavailable);
+    return;
+  }
+  const offsets = sourceOffsets.value;
+  const actor = capturePageActorContext();
+  const controller = new AbortController();
+  const pending = { status: 'loading', reasons: ['loading'], controller };
+  paragraphEvidence.set(id, pending);
+  const settle = (entry) => {
+    if (paragraphEvidence.get(id) !== pending || controller.signal.aborted || !isPageActorContextCurrent(actor) ||
+        scanStore.currentResultHistoryId !== detectionId || snapshot !== scanStore.resultInputText || snapshot !== scanStore.inputText) return;
+    if (expandedSentenceIds.value.includes(id)) paragraphEvidence.set(id, entry);
+    else paragraphEvidence.delete(id);
+  };
+
+  try {
+    const response = await scanStore.loadParagraphEvidence(detectionId, id, controller.signal);
+    const range = response.sourceRange;
+    const needsRange = range || response.observations.length || response.status === 'complete' || response.status === 'partial';
+    const rangeMatches = range && Number.isInteger(range.start) && Number.isInteger(range.end) &&
+      offsets[range.start] === source.start && offsets[range.end] === source.end;
+    if (response.detectionId !== detectionId || response.paragraphId !== id || (needsRange && !rangeMatches)) {
+      settle(unavailable);
+      return;
+    }
+    const observations = response.observations.map((observation) => {
+      const marks = observation.basis.scope === 'spans' && observation.value > 0
+        ? (observation.basis.offsets ?? []).filter(({ start, end }) => Number.isInteger(start) && Number.isInteger(end) &&
+          start >= 0 && end > start && end <= range.end - range.start).map(({ start, end }) => ({
+          start: offsets[range.start + start] - source.start,
+          end: offsets[range.start + end] - source.start,
+        })) : [];
+      const firstMark = marks[0];
+      return { ...observation, marks, example: firstMark ? source.text.slice(firstMark.start, firstMark.end) : '' };
+    });
+    const reasons = response.reasons.filter((reason) => !observations.some((item) => item.reasons.includes(reason)));
+    settle({
+      status: response.status,
+      route: response.route,
+      reasons: response.reasons.length ? reasons : response.status === 'failed' ? ['failed'] :
+        response.status === 'unavailable' ? ['source_unavailable'] : [],
+      observations,
+      marks: observations.flatMap((observation) => observation.marks).sort((a, b) => a.start - b.start),
+    });
+  } catch (error) {
+    if (error?.status === 404) settle(unavailable);
+    else settle({ status: 'failed', reasons: [error?.status === 408 ? 'timeout' : 'failed'] });
+  }
+};
+
+const paragraphEvidenceReason = (reason) => {
+  const key = `scan.results.paragraphEvidence.reasons.${reason}`;
+  const message = t(key);
+  if (message !== key) return message;
+  const existingKey = `scan.evidence.reasons.${reason}`;
+  const existing = t(existingKey);
+  return existing === existingKey ? t('scan.results.paragraphEvidence.reasons.failed') : existing;
+};
+
+const formatParagraphObservation = ({ metric, value, unit, example }) => {
+  const key = `scan.results.paragraphEvidence.${metric}`;
+  if (value === null) return t(`${key}.missing`);
+  return t(`${key}.${example ? 'withExample' : 'value'}`, { value, unit: t(`scan.results.paragraphEvidence.units.${unit}`), example });
+};
+
+const formatParagraphRoute = ({ language, domain }) => t('scan.results.paragraphEvidence.documentContext', {
+  language: t(`scan.evidence.route.values.language.${language}`),
+  domain: t(`scan.evidence.route.values.domain.${domain}`),
+});
+
 const toggleResultSentence = async (sentence) => {
   const id = sentence.id;
   if (expandedSentenceIds.value.includes(id)) {
     expandedSentenceIds.value = expandedSentenceIds.value.filter((item) => item !== id);
+    if (paragraphEvidence.get(id)?.status !== 'loading') paragraphEvidence.delete(id);
     return;
   }
   expandedSentenceIds.value = [...expandedSentenceIds.value, id];
   editorMode.value = 'preview';
   setActiveSentence(getSentenceDefaultActiveId(sentence));
+  void loadSelectedParagraphEvidence(sentence);
   await nextTick();
   const mark = Array.from(previewContentRef.value?.querySelectorAll('[data-sentence-id]') || [])
     .find((item) => item.getAttribute('data-sentence-id') === getSentenceDefaultActiveId(sentence));
@@ -2334,6 +2445,7 @@ const loadHistoryRecord = async (id) => {
     toggleHistorySelection(id);
     return;
   }
+  if (String(id) !== String(scanStore.currentResultHistoryId)) clearParagraphEvidence();
   let record = historyRecords.value.find((item) => String(item.id) === String(id));
   const context = capturePageActorContext();
   if (!record || !record.analysis) {
@@ -2491,6 +2603,10 @@ const resetPageSessionState = () => {
 };
 
 watch(() => scanStore.sessionGeneration, resetPageSessionState, { flush: 'sync' });
+watch([
+  () => Boolean(scanStore.result), () => scanStore.currentResultHistoryId, () => scanStore.resultInputText,
+  () => scanStore.inputText, () => scanStore.sessionGeneration, () => authStore.isAuthenticated, getAuthenticatedActorUserId,
+], clearParagraphEvidence, { flush: 'sync' });
 
 onMounted(async () => {
   await scanStore.loadExamples(locale.value);
@@ -2525,6 +2641,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   preflightPageDisposed = true;
+  clearParagraphEvidence();
   quotaAnimationVersion += 1;
   cancelResultEnter();
   document.removeEventListener('click', onGlobalClick);
@@ -2703,7 +2820,7 @@ const parseFeatures = (value) => {
     .filter((item) => allowedFunctionKeys.has(item));
 };
 
-const formatHighlightedSentence = (sentence, occurrence = null) => {
+const formatHighlightedSentence = (sentence) => {
   const classes = getProbabilityTextClasses(clampProbability(sentence.probability), sentence?.type);
   const startParagraph = Number(sentence?.startParagraph ?? sentence?.start_paragraph);
   const firstParagraphIndex = Number.isFinite(startParagraph) && startParagraph > 0 ? startParagraph : 1;
@@ -2713,15 +2830,18 @@ const formatHighlightedSentence = (sentence, occurrence = null) => {
     .filter(([item]) => countVisibleCharacters(item) > 0)
     .map((line, index) => {
       const [item] = line;
-      const lineStart = line.index;
       const sentenceId = buildSentenceParagraphLinkId(sentence, firstParagraphIndex + index);
       const blockAttribute = blockId && blockId !== sentenceId ? ` data-sentence-block-id="${escapeHtml(blockId)}"` : '';
-      let content = escapeHtml(item);
-      if (occurrence && occurrence.start >= lineStart && occurrence.end <= lineStart + item.length) {
-        const start = occurrence.start - lineStart;
-        const end = occurrence.end - lineStart;
-        content = `${escapeHtml(item.slice(0, start))}<mark tabindex="-1" data-testid="corpus-expression-hit" class="rounded-sm bg-slate-200 text-inherit outline outline-1 outline-slate-500">${escapeHtml(item.slice(start, end))}</mark>${escapeHtml(item.slice(end))}`;
+      let content = '';
+      let cursor = 0;
+      // Evidence marks are validated against a single exact source line.
+      for (const { start, end } of paragraphEvidence.get(blockId)?.marks ?? []) {
+        if (end <= cursor) continue;
+        content += escapeHtml(item.slice(cursor, Math.max(start, cursor)));
+        content += `<mark data-testid="paragraph-evidence-mark" class="rounded-sm bg-amber-100 text-inherit">${escapeHtml(item.slice(Math.max(start, cursor), end))}</mark>`;
+        cursor = end;
       }
+      content += escapeHtml(item.slice(cursor));
       return `<p class="font-semibold leading-relaxed ${classes}" data-sentence-id="${escapeHtml(sentenceId)}"${blockAttribute}>${content}</p>`;
     })
     .join('');

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectText, preflightText } from './scan';
+import { detectText, fetchParagraphEvidence, preflightText } from './scan';
 import type { EvidenceResult } from './scan';
 import { getHistoryList, getHistoryRecord, updateHistoryRecord } from './history';
 
@@ -17,6 +17,23 @@ describe('detectText guest identity pinning', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     window.localStorage.clear();
+  });
+
+  it.each(['selected-guest-token', ''])('段落请求只发送记录及段落标识，固定会话凭据 %s', async (guestToken) => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{"status":"unavailable"}', {
+      headers: { 'content-type': 'application/json' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    window.localStorage.setItem('guest_token', 'other-tab-token');
+    const controller = new AbortController();
+    expect(await fetchParagraphEvidence(42, 'para-1', guestToken, controller.signal)).toEqual({ status: 'unavailable' });
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/v1/detections/42/paragraphs/para-1/evidence');
+    expect(options.method).toBe('POST');
+    expect(options.body).toBeUndefined();
+    expect(options.credentials).toBe('include');
+    expect(new Headers(options.headers).get('Authorization')).toBe(guestToken ? `Bearer ${guestToken}` : null);
+    expect(new Headers(options.headers).has('Idempotency-Key')).toBe(false);
   });
 
   it.each(['guest-a-token', ''])('长度预检固定当前凭据%s，使用cookie或显式游客Bearer且不发送检测任务参数', async (guestToken) => {
